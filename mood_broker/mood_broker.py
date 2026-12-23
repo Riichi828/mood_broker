@@ -204,7 +204,7 @@ class MoodBroker(Node):
             f'mood_broker started (personality={self.personality}).'
         )
 
-def get_validated_float(
+    def get_validated_float(
         self, name, default, min_value=0.0, strict_min=False, max_value=None
     ):
         raw = self.get_parameter(name).value

@@ -4,7 +4,7 @@
   <name>mood_broker</name>
   <version>0.0.0</version>
   <description>ROS 2 middleware node that regulates robot velocity based on mood and fatigue.</description>
-  <maintainer email="s25c1121px@chibatech.ac.jp'"><Riichi828></maintainer>
+  <maintainer email="s25c1121px@chibatech.ac.jp">Riichi828</maintainer>
   <license>BSD-3-Clause</license>
 
   <exec_depend>rclpy</exec_depend>
