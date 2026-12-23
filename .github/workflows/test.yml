@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 Riichi828
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    container:
+      image: ros:jazzy-ros-base
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare workspace and install dependencies
+        run: |
+          mkdir -p "$HOME/ros2_ws/src"
+          cp -r "$GITHUB_WORKSPACE" "$HOME/ros2_ws/src/mood_broker"
+          apt-get update
+          source /opt/ros/jazzy/setup.bash
+          rosdep update
+          rosdep install --from-paths "$HOME/ros2_ws/src" --ignore-src -r -y
+
+      - name: Build
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          cd "$HOME/ros2_ws"
+          colcon build --packages-select mood_broker
+
+      - name: Run integration test
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          source "$HOME/ros2_ws/install/setup.bash"
+          cd "$HOME/ros2_ws/src/mood_broker"
+          bash ./test/test.bash
