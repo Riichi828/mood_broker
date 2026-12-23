@@ -12,7 +12,32 @@ from std_srvs.srv import Trigger
 
 
 def clamp(value, low, high):
+    if math.isnan(value):
+        return low
     return max(low, min(high, value))
+
+
+def is_valid_twist(msg):
+    values = (
+        msg.linear.x,
+        msg.linear.y,
+        msg.linear.z,
+        msg.angular.x,
+        msg.angular.y,
+        msg.angular.z,
+    )
+    return all(math.isfinite(float(v)) for v in values)
+
+
+def copy_twist(src):
+    out = Twist()
+    out.linear.x = float(src.linear.x)
+    out.linear.y = float(src.linear.y)
+    out.linear.z = float(src.linear.z)
+    out.angular.x = float(src.angular.x)
+    out.angular.y = float(src.angular.y)
+    out.angular.z = float(src.angular.z)
+    return out
 
 
 PERSONALITY_PROFILES = {
@@ -60,13 +85,12 @@ PERSONALITY_PROFILES = {
     },
 }
 
-
 class MoodBroker(Node):
 
     def __init__(self):
         super().__init__('mood_broker')
 
-        # パラメータの宣言と読み込み
+        # パラメータの宣言
         self.declare_parameter('personality', 'balanced')
         self.declare_parameter('timer_period_sec', 0.2)
         self.declare_parameter('cmd_timeout_sec', 1.0)
@@ -80,6 +104,7 @@ class MoodBroker(Node):
         self.declare_parameter('exhaust_threshold', 95.0)
         self.declare_parameter('recover_threshold', 70.0)
 
+        # パラメータの読み込みと妥当性チェック
         requested_personality = str(self.get_parameter('personality').value)
         if requested_personality in PERSONALITY_PROFILES:
             self.personality = requested_personality
@@ -91,29 +116,51 @@ class MoodBroker(Node):
             self.personality = 'balanced'
         self.profile = PERSONALITY_PROFILES[self.personality]
 
-        self.timer_period = float(self.get_parameter('timer_period_sec').value)
-        self.cmd_timeout = float(self.get_parameter('cmd_timeout_sec').value)
-        self.fatigue_gain = float(self.get_parameter('fatigue_gain').value)
-        self.fatigue_recovery = float(
-            self.get_parameter('fatigue_recovery').value
+        self.timer_period = self.get_validated_float(
+            'timer_period_sec', 0.2, min_value=0.0, strict_min=True
         )
-        self.caution_gain = float(self.get_parameter('caution_gain').value)
-        self.caution_recovery = float(
-            self.get_parameter('caution_recovery').value
+        self.cmd_timeout = self.get_validated_float(
+            'cmd_timeout_sec', 1.0, min_value=0.0, strict_min=True
         )
-        self.accel_threshold = float(
-            self.get_parameter('accel_threshold').value
+        self.fatigue_gain = self.get_validated_float(
+            'fatigue_gain', 12.0, min_value=0.0
         )
-        self.boredom_gain = float(self.get_parameter('boredom_gain').value)
-        self.boredom_recovery = float(
-            self.get_parameter('boredom_recovery').value
+        self.fatigue_recovery = self.get_validated_float(
+            'fatigue_recovery', 6.0, min_value=0.0
         )
-        self.exhaust_threshold = float(
-            self.get_parameter('exhaust_threshold').value
+        self.caution_gain = self.get_validated_float(
+            'caution_gain', 35.0, min_value=0.0
         )
-        self.recover_threshold = float(
-            self.get_parameter('recover_threshold').value
+        self.caution_recovery = self.get_validated_float(
+            'caution_recovery', 10.0, min_value=0.0
         )
+        self.accel_threshold = self.get_validated_float(
+            'accel_threshold', 0.8, min_value=0.0
+        )
+        self.boredom_gain = self.get_validated_float(
+            'boredom_gain', 10.0, min_value=0.0
+        )
+        self.boredom_recovery = self.get_validated_float(
+            'boredom_recovery', 20.0, min_value=0.0
+        )
+        self.exhaust_threshold = self.get_validated_float(
+            'exhaust_threshold',
+            95.0,
+            min_value=0.0,
+            strict_min=True,
+            max_value=100.0,
+        )
+        self.recover_threshold = self.get_validated_float(
+            'recover_threshold', 70.0, min_value=0.0, max_value=100.0
+        )
+        if self.recover_threshold >= self.exhaust_threshold:
+            fallback = max(0.0, self.exhaust_threshold - 10.0)
+            self.get_logger().warning(
+                f'recover_threshold ({self.recover_threshold}) must be smaller '
+                f'than exhaust_threshold ({self.exhaust_threshold}). '
+                f'Using {fallback}.'
+            )
+            self.recover_threshold = fallback
 
         # 状態管理用の属性（0.0〜100.0）
         self.fatigue = 0.0
@@ -125,6 +172,7 @@ class MoodBroker(Node):
         # 指令・時刻の記録
         self.last_twist = Twist()
         self.last_cmd_time = None
+        self.invalid_cmd_active = False
         self.prev_speed = 0.0
         self.last_update_time = self.get_clock().now()
         self.last_mode = None
@@ -156,8 +204,41 @@ class MoodBroker(Node):
             f'mood_broker started (personality={self.personality}).'
         )
 
+def get_validated_float(
+        self, name, default, min_value=0.0, strict_min=False, max_value=None
+    ):
+        raw = self.get_parameter(name).value
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            self.get_logger().warning(
+                f'Invalid parameter "{name}"={raw!r}. Using default {default}.'
+            )
+            return float(default)
+
+        too_small = (value <= min_value) if strict_min else (value < min_value)
+        too_large = (max_value is not None) and (value > max_value)
+        if not math.isfinite(value) or too_small or too_large:
+            self.get_logger().warning(
+                f'Out-of-range parameter "{name}"={value}. '
+                f'Using default {default}.'
+            )
+            return float(default)
+        return value
+
     def on_cmd_vel(self, msg):
-        self.last_twist = msg
+        if not is_valid_twist(msg):
+            if not self.invalid_cmd_active:
+                self.get_logger().warning(
+                    'Received non-finite cmd_vel (NaN/inf). Stopping safely.'
+                )
+                self.invalid_cmd_active = True
+            self.last_twist = Twist()
+            self.last_cmd_time = None
+            return
+
+        self.invalid_cmd_active = False
+        self.last_twist = copy_twist(msg)
         self.last_cmd_time = self.get_clock().now()
 
     def on_praise(self, request, response):
@@ -192,9 +273,11 @@ class MoodBroker(Node):
         self.boredom = 0.0
         self.energy = 60.0
         self.exhausted = False
+        self.invalid_cmd_active = False
         self.prev_speed = 0.0
         self.last_twist = Twist()
         self.last_cmd_time = None
+        self.last_update_time = self.get_clock().now()
         self.last_mode = None
         response.success = True
         response.message = 'All mood scores reset.'
@@ -275,14 +358,21 @@ class MoodBroker(Node):
         dt = clamp(dt, 0.0, 1.0)
         self.last_update_time = now
 
-        has_recent_cmd = (
-            self.last_cmd_time is not None
-            and (now - self.last_cmd_time).nanoseconds / 1e9 <= self.cmd_timeout
-        )
+        has_recent_cmd = False
+        if self.last_cmd_time is not None:
+            elapsed = (now - self.last_cmd_time).nanoseconds / 1e9
+            has_recent_cmd = 0.0 <= elapsed <= self.cmd_timeout
+
         active_twist = self.last_twist if has_recent_cmd else Twist()
         speed = math.hypot(active_twist.linear.x, active_twist.linear.y) + abs(
             active_twist.angular.z
         )
+        if not math.isfinite(speed):
+            self.get_logger().warning(
+                'Computed speed overflowed (non-finite). Stopping safely.'
+            )
+            active_twist = Twist()
+            speed = 0.0
 
         self.update_scores(dt, speed)
         mode, scale, text = self.decide_mode()
